@@ -1543,26 +1543,45 @@ static void assign_lvar_offsets(Obj *prog) {
 
 static void emit_data(Obj *prog) {
   for (Obj *var = prog; var; var = var->next) {
+    // A weak reference resolves to 0 when no unit defines the symbol.
+    if (!var->is_function && !var->is_definition && var->is_weak) {
+      println("  .weak %s", var->name);
+      continue;
+    }
+
     if (var->is_function || !var->is_definition)
       continue;
 
+    if (var->alias_of) {
+      println("  .%s %s", var->is_weak ? "weak" : "globl", var->name);
+      println("  .set %s, %s", var->name, var->alias_of);
+      continue;
+    }
+
     if (var->is_static)
       println("  .local %s", var->name);
+    else if (var->is_weak)
+      println("  .weak %s", var->name);
     else
       println("  .globl %s", var->name);
 
-    int align = (var->ty->kind == TY_ARRAY && var->ty->size >= 16)
+    // PPC records are packed back to back in their sections: no array padding.
+    int align = (var->ty->kind == TY_ARRAY && var->ty->size >= 16 && !var->section)
       ? MAX(16, var->align) : var->align;
 
-    // Common symbol
-    if (opt_fcommon && var->is_tentative) {
+    // Common symbol. PPC objects with tags in their data are weak instead.
+    if (opt_fcommon && var->is_tentative && !var->init_data) {
       println("  .comm %s, %d, %d", var->name, var->ty->size, align);
       continue;
     }
 
     // .data or .tdata
     if (var->init_data) {
-      if (var->is_tls)
+      if (var->section && var->comdat)
+        println("  .section %s,\"awG\",@progbits,%s,comdat", var->section, var->comdat);
+      else if (var->section)
+        println("  .section %s,\"aw\",@progbits", var->section);
+      else if (var->is_tls)
         println("  .section .tdata,\"awT\",@progbits");
       else if (var->is_readonly)
         println("  .section .data.rel.ro,\"aw\",@progbits");
@@ -1578,9 +1597,10 @@ static void emit_data(Obj *prog) {
       int pos = 0;
       while (pos < var->ty->size) {
         if (rel && rel->offset == pos) {
-          println("  .quad %s%+ld", *rel->label, rel->addend);
+          int size = rel->size ? rel->size : 8;
+          println("  .%s %s%+ld", size == 4 ? "long" : "quad", *rel->label, rel->addend);
           rel = rel->next;
-          pos += 8;
+          pos += size;
         } else {
           println("  .byte %d", var->init_data[pos++]);
         }
@@ -1753,28 +1773,6 @@ static void emit_text(Obj *prog) {
   }
 }
 
-static void emit_init_array(Obj *prog) {
-  for (Obj *fn = prog; fn; fn = fn->next) {
-    if (!fn->is_function || !fn->is_definition || !fn->init_priority)
-      continue;
-
-    println("  .section .init_array.%d,\"aw\"", fn->init_priority);
-    println("  .align 8");
-    println("  .quad %s", fn->name);
-  }
-}
-
-static void emit_fini_array(Obj *prog) {
-  for (Obj *fn = prog; fn; fn = fn->next) {
-    if (!fn->is_function || !fn->is_definition || !fn->fini_priority)
-      continue;
-
-    println("  .section .fini_array.%d,\"aw\"", fn->fini_priority);
-    println("  .align 8");
-    println("  .quad %s", fn->name);
-  }
-}
-
 void codegen(Obj *prog, FILE *out) {
   output_file = out;
 
@@ -1785,6 +1783,4 @@ void codegen(Obj *prog, FILE *out) {
   assign_lvar_offsets(prog);
   emit_data(prog);
   emit_text(prog);
-  emit_init_array(prog);
-  emit_fini_array(prog);
 }

@@ -7,29 +7,22 @@
 #define FIXED const
 #endif
 
-#if defined(TEST_HUGE) || defined(TEST_OVERFLOW) || defined(TEST_BYTE_OVERFLOW) || defined(TEST_FAIL_ALLOC)
+// lld builds the dispatch table at link time. A closed table that does not
+// fit in memory is rejected by the compiler, an open one by lld.
+#if defined(TEST_OVERFLOW) || defined(TEST_BYTE_OVERFLOW)
 typedef struct Dimension {} enum { one, two, three } FIXED Dimension;
-#ifdef TEST_FAIL_ALLOC
-// Deterministic fault injection; this program never calls get_spec_ptr, so
-// no tag-pointer array needs allocation before the dispatch table.
-void *calloc(unsigned long n, unsigned long size) { return NULL; }
-void huge<Dimension *a>(void) = 0;
-#else
 void huge<Dimension *a0, Dimension *a1, Dimension *a2, Dimension *a3,
           Dimension *a4, Dimension *a5, Dimension *a6, Dimension *a7,
           Dimension *a8, Dimension *a9, Dimension *a10, Dimension *a11,
-          Dimension *a12, Dimension *a13, Dimension *a14, Dimension *a15
-#if defined(TEST_OVERFLOW) || defined(TEST_BYTE_OVERFLOW)
-          , Dimension *a16, Dimension *a17, Dimension *a18, Dimension *a19,
+          Dimension *a12, Dimension *a13, Dimension *a14, Dimension *a15,
+          Dimension *a16, Dimension *a17, Dimension *a18, Dimension *a19,
           Dimension *a20, Dimension *a21, Dimension *a22, Dimension *a23,
           Dimension *a24, Dimension *a25, Dimension *a26, Dimension *a27,
           Dimension *a28, Dimension *a29, Dimension *a30
 #ifdef TEST_OVERFLOW
           , Dimension *a31
 #endif
-#endif
           >(void) = 0;
-#endif
 int main(void) { puts("unexpected main"); return 0; }
 #else
 

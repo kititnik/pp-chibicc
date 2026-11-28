@@ -1,4 +1,16 @@
-# PPC extension snapshot 28
+# PPC extension snapshot 29
+
+PPC dispatch moved from startup constructors to the linker. The compiler
+emits the section format of the ppclang lld work (pp_specs_/pp_impl_/pp_desc_,
+linker-checks/FORMAT.md); the PP extension of lld numbers specializations by
+record position, defines __pp_tagval_ tag symbols and builds every dispatch
+table. Constructors 101/151/201/301/351/361/401, destructors 151/201, the
+__ppc_*_count/_tag/_table/_spec_ptr_tags symbols and init/fini priorities are
+removed. Closed families keep their constant indices; an incomplete closed
+table and a duplicate handler are now link errors. Open/opaque functions keep
+the call-time diagnostic stub as a weak default. All PPC objects must be
+rebuilt and linked with this lld, non-PIE. --closed-program is rejected.
+The details are in the runtime strategy list below.
 
 This snapshot starts a Procedural-Parametric C experiment on top of
 `rui314/chibicc` commit `90d1f7f199cc55b13c7fdb5839d1409806633fdb`.
@@ -846,53 +858,51 @@ Current implementation strategy:
   extensions of such a generalization are rejected.
 - The hidden tag field is the first struct member. The generalization uses
   tag 0; concrete non-default specializations have declaration-order tags 1..N
-  for closed definitions and startup-assigned tags for open families. A named default specialization also uses tag 0 and does not need a
-  runtime tag cell.
-- Each generalization has a common runtime counter:
-  `__ppc_<type>_count`.
-- Generalizations used with `get_spec_ptr` also have a common runtime
-  tag-carrier array pointer:
-  `__ppc_<type>_spec_ptr_tags`.
-- Each specialization has a common runtime tag cell:
-  `__ppc_<type>_<specialization>_tag`.
-- Specialization constructors in `.init_array.101` increment the counter for
-  open families, or store fixed indices/counts for closed families. They are idempotent, so a PPC header included by several
-  translation units does not register the same specialization more than once.
-- Tag-carrier constructors in `.init_array.151` allocate and fill the
-  `get_spec_ptr` array after specialization tags have been assigned and before
-  dispatch tables are allocated.
-- Each PPC function has a common dispatch table:
-  `__ppc_<function>_table`.
-- For functions with several PPC parameters, the dispatch table is stored as a
-  flat one-dimensional array. The runtime table size is:
-  `(count1 + 1) * (count2 + 1) * ... * (countN + 1)`.
-- A multimethod call computes the flat index in row-major order:
-  `(((tag1 * extent2) + tag2) * extent3 + tag3) ...`, where
-  `extentK = countK + 1`.
-- PPC handler identity is now keyed by both the numeric tag coordinates and a
-  wildcard mask. Thus `struct Figure *` and `struct Figure.void *` are distinct:
-  the former is the all-table default coordinate, while the latter is the
-  concrete zero tag coordinate.
-- Table constructors in `.init_array.201` allocate a zeroed table once. All
-  slots remain null until registration. Real all-general defaults, such as
-  `FigurePair<struct Figure *a, struct Figure *b>() { ... }`, register at
-  `.init_array.301` by filling only null slots. Concrete registrations always
-  overwrite their coordinate, so their priority does not depend on whether
-  they execute before or after the default registration, even across units.
-- If every PPC parameter of a function belongs to a closed generalization and
-  the function has no local concrete all-general default handler, a later
-  `.init_array.351` completeness
-  checker aborts before `main` if any specialization tuple is still uncovered.
-  Actual defaults from other units have already filled holes by this phase.
-- Non-strict open/opaque declarations without a real default fill remaining
-  null slots with generated diagnostic handlers at `.init_array.361`, after
-  all closed completeness checks. Such a stub cannot hide a closed hole or
-  block a real default registered in another unit. Global PPC initialization
-  at priority 401 still happens after all these phases.
-- The diagnostic handler has the same generic PPC signature as the table entry.
-  It prints the PPC function name and the actual runtime tag coordinates, for
-  example `PPC dispatch error: uncovered handler for Missing<0, 1>()`, and then
-  calls `abort()`.
+  for closed definitions and link-time tags (record positions) for open families. A named default specialization also uses tag 0: its record is the
+  tag-0 record.
+- Dispatch data is built by the PP extension of lld, in the section format
+  of the ppclang work (linker-checks/FORMAT.md); no PPC code runs before
+  `main`. Each specialization emits a 16-byte `pp_specs_<Gen>` record
+  `{name, 0}` labelled `__pp_marker_<Gen>__<spec>`, each record in its own
+  COMDAT group, so a header seen by many units contributes one record. The
+  tag of an open specialization is the position of its record in the linked
+  section: lld defines the absolute symbol `__pp_tagval_<Gen>__<spec>`, and
+  the compiler uses its address (`lea`/`ptrtoint` in code, `.long` in data).
+- The tag-0 record (`void` or the named `default`) is emitted first in every
+  unit, so it is first in the linked section and the constant 0 is valid.
+  Closed families are complete in every unit and keep declaration-order
+  constants 0..N, which therefore equal their record positions.
+- The number of specializations of an open family, including zero, is
+  `(__stop_pp_specs_<Gen> - __start_pp_specs_<Gen>) / 16`.
+- `get_spec_ptr` uses the parallel section `pp_spectags_<Gen>`: one `int` per
+  `pp_specs_` record, in the same COMDAT group, holding the record's tag.
+  Element `i` is the tag-only pseudo object of index `i`.
+- Each PPC function emits one COMDAT `pp_desc_<Fn>` descriptor
+  `{default, &__start_pp_specs_<Gen> per axis}` and, where a concrete handler
+  is defined, a `pp_impl_<Fn>` record `{handler, marker per axis}`. Handler
+  declarations seen through headers do not add records. lld synthesizes the
+  dense table `pp_table_<Fn>` and calls read `__start_pp_table_<Fn>[index]`.
+- The flat index is row-major: `(((tag1 * extent2) + tag2) * extent3 + tag3)`.
+  A wildcard all-general handler is the table default, `Base.void` or the
+  named default specialization is the concrete zero coordinate.
+- The default field refers to `__pp_default_<Fn>`. The unit defining the real
+  all-general handler defines it as an alias. Elsewhere it is weak: for an
+  all-closed function an unresolved weak reference means "no default" and
+  lld reports every empty cell (`no handler for Fn<...>`), replacing the old
+  pre-`main` completeness check; where an axis is visibly open (a complete
+  non-const family) it is a weak alias of the diagnostic stub, which a real
+  default from any unit replaces. A unit that sees families only through
+  forward declarations emits just the weak reference, so it cannot hide a
+  hole in a closed table. The stub prints `PPC dispatch error: uncovered handler for
+  Missing<0, 1>()` and calls `abort()`.
+- Two concrete handlers for one cell are a link error (`duplicate handler`),
+  regardless of object order; two real defaults are a duplicate symbol.
+- Global/static PPC objects carry their tags in their initial data. Tentative
+  definitions with tags are weak data definitions instead of common symbols.
+- Programs with PPC dispatch data link only with this lld, non-PIE. The
+  driver uses `ld.lld` (override with `PPCHIBICC_LD`); CMake test links use
+  `-no-pie -fuse-ld=lld`. `--closed-program` is rejected: its sealer froze
+  tables built by startup constructors, and every table is now static.
 - `create_spec(struct Figure.rectangle)` lowers to an internal expression that
   allocates `sizeof(struct Figure.rectangle)` bytes with `calloc`, writes every
   reachable hidden tag field from the generated PPC type, and returns
@@ -916,46 +926,26 @@ Current implementation strategy:
 - `init_spec(Shape.color.rect[2], ptr)` casts `ptr` to the corresponding
   element pointer type, initializes the tag chain in every fixed-size array
   element, and still accepts `void *` for arbitrary caller-provided memory.
-- `get_spec_size(struct Figure)` is a literal for a visible closed definition,
-  otherwise `__ppc_Figure_count + 1`; both include the zero coordinate.
-- `get_spec_ptr(struct Figure, i)` stores `i` in a local temporary, checks that
-  `0 <= i < get_spec_size(struct Figure)`, and returns
-  `(struct Figure *)&__ppc_Figure_spec_ptr_tags[i]`. The returned pointer is a
-  tag-only pseudo object and must not be used for field access.
 - `spec_index_cmp(a, b)` stores both operands in temporaries, reads their
   hidden tag fields, and returns the common tag value if they match, otherwise
   `-1`. Both operands must point into the same PPC generalization family.
-- Table finalizers in `.fini_array.201` call `free()` for allocated dispatch
-  tables and reset the common table pointer to zero. They are safe if several
-  translation units emitted the same finalizer pattern.
-- Tag-carrier finalizers in `.fini_array.151` free arrays allocated for
-  `get_spec_ptr` and reset the common pointer to zero.
-- Handler constructors in `.init_array.301` write specialization handler
-  pointers into the table using literal closed indices or open runtime tags. A `Base.void`
-  handler, or a named default-specialization handler, contributes a literal
-  zero coordinate.
 - PPC handler implementation symbols follow ordinary C linkage rules. A
   non-`static` handler definition such as `RunThread<ThreadData.Rect *r>()`
-  emits an externally visible generated symbol, so constructors emitted from
-  header declarations in other translation units can resolve it at link time.
-- PPC specialization types receive stable internal names derived from their
-  source-level path, for example `Figure_rect`, `Figure_trian`, and
-  `Shape_color_rect`. These names are used for generated handler symbols;
-  runtime dispatch table coordinates use literal closed indices or
-  constructor-assigned open tags.
+  emits an externally visible generated symbol.
 - A named incomplete struct used in PPC syntax is treated as an external PPC
-  generalization. The compiler emits the common runtime symbols needed for the
-  family and reads the hidden first tag through the pointer ABI, without
+  generalization. The compiler refers to the family's linker symbols and reads the hidden first tag through the pointer ABI, without
   requiring the full `case` declaration in that translation unit. Full
   declarations are still required where specialization names, object layout,
   `create_spec`, or specialization fields are used.
-- Global/static PPC variable constructors in `.init_array.401` initialize all
-  runtime hidden tag fields reachable inside the variable after specialization
-  tags have been assigned. Enum feature initializers retain their selected
-  feature for each initialized object or array element instead of resetting
-  those objects to the declared zero specialization.
-- PPC calls are lowered to a table lookup by reading the hidden first tag field;
-  the previous `switch`-based prototype dispatch has been removed.
+- `get_spec_size(struct Figure)` is a literal for a visible closed definition,
+  otherwise the linked `pp_specs_` size; both include the zero coordinate.
+- `get_spec_ptr(struct Figure, i)` stores `i` in a local temporary, checks that
+  `0 <= i < get_spec_size(struct Figure)`, and returns
+  `(struct Figure *)&__start_pp_spectags_Figure[i]`. The returned pointer is a
+  tag-only pseudo object and must not be used for field access.
+- PPC specialization types receive stable internal names derived from their
+  source-level path, for example `Figure_rect`, `Figure_trian`, and
+  `Shape_color_rect`. These names are used for generated handler symbols.
 
 Still limited:
 
@@ -975,10 +965,8 @@ Still limited:
   a matching subspace yet; use `Base.void` or the named default specialization
   for the concrete zero coordinate, or use the all-general handler as the
   default for the whole table
-- runtime symbols are still generated directly by the compiler prototype; the
-  declaration/definition model should be made more explicit before treating
-  this as a stable ABI
-- no linker extension is required in this snapshot
+- dispatch tables require the PP extension of lld (non-PIE ELF/x86-64);
+  static archives need `--whole-archive` for units with only PPC records
 - `create_spec` currently owns allocation only; explicit deallocation helpers
   and ownership conventions are not defined yet
 - the basic runtime helper set now covers `init_spec`, `create_spec`,

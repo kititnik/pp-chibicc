@@ -11,6 +11,7 @@ result_dir=$(realpath "$7")
 export PPCHIBICC_LLVM_OPT=$llvm_opt PPCHIBICC_LLVM_LLC=$llvm_llc
 source=$source_dir/test/llvm/valid/ppc-closed-dispatch.c
 helper=$source_dir/test/llvm/support/closed-dispatch-override.c
+duplicate=$source_dir/test/llvm/support/closed-dispatch-duplicate.c
 expected=$source_dir/test/llvm/valid/ppc-closed-dispatch.expected
 fail() { echo "LLVM closed dispatch: $*" >&2; exit 1; }
 run() {
@@ -55,6 +56,20 @@ for mode in runtime table switch; do
       "$host_cc" "$result_dir/helper.$other.o" "$prefix.$variant.o" -o "$prefix.$variant-$other-reversed.exe"
       run "$prefix.$variant-$other-reversed.exe" reversed
     done
+  done
+done
+# A second handler for the same cell from another unit is rejected by lld,
+# in either object order.
+"$compiler" --ppc-dispatch=runtime -c "$duplicate" -o "$result_dir/duplicate.native.o"
+"$compiler" --backend=llvm --ppc-dispatch=runtime -O2 -c "$duplicate" -o "$result_dir/duplicate.llvm.o"
+for other in native llvm; do
+  for order in forward reversed; do
+    set -- "$result_dir/runtime.native.o" "$result_dir/duplicate.$other.o"
+    [ "$order" = forward ] || set -- "$2" "$1"
+    set -- "$@" "$result_dir/helper.native.o"
+    exe=$result_dir/duplicate-$other-$order.exe
+    if "$host_cc" "$@" -o "$exe" 2>"$exe.stderr"; then fail 'duplicate handler linked'; fi
+    grep -Fq 'duplicate handler for dispatch_pick<second>' "$exe.stderr" || fail 'duplicate handler diagnostic'
   done
 done
 echo 'LLVM closed dispatch tests passed'

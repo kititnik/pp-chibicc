@@ -5,6 +5,6 @@
 int host_active_second(void);
 int main(int argc, char **argv) {
   dispatch_second_base = host_active_second();
-  if (dispatch_second_base != (argc > 1 ? 30 : 300)) return 4;
+  if (dispatch_second_base != 30) return 4;
   return closed_dispatch_main();
 }

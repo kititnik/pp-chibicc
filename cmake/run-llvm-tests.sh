@@ -254,9 +254,17 @@ for feature in UNCOVERED UNCOVERED_MULTI UNCOVERED_FLOAT UNCOVERED_RECORD UNCOVE
     UNCOVERED_FLOAT) message='PPC dispatch error: uncovered handler for dispatch<1>()' ;;
     UNCOVERED_RECORD) message='PPC dispatch error: uncovered handler for dispatch<1>()' ;;
     UNCOVERED_REAL_RECORD) message='PPC dispatch error: uncovered handler for dispatch<1>()' ;;
-    INCOMPLETE) message='PPC completeness error: missing handler for dispatch table slot' ;;
+    INCOMPLETE) message='no handler for dispatch<' ;;
   esac
   for variant in x86 O0 O2; do
+    # A closed family's incomplete table is rejected by lld at link time.
+    if [ "$feature" = INCOMPLETE ]; then
+      if "$host_cc" "$prefix.$variant.o" -o "$prefix.$variant.exe" 2>"$prefix.$variant.stderr"; then
+        fail "$feature was not rejected by the linker ($variant)"
+      fi
+      grep -Fq "$message" "$prefix.$variant.stderr" || fail "missing $feature diagnostic ($variant)"
+      continue
+    fi
     "$host_cc" "$prefix.$variant.o" -o "$prefix.$variant.exe"
     if "$prefix.$variant.exe" >"$prefix.$variant.stdout" 2>"$prefix.$variant.stderr"; then
       fail "$feature runtime error was not detected ($variant)"

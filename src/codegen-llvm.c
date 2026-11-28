@@ -437,6 +437,10 @@ static void llvm_reference(Obj *obj) {
   llvm_refs = ref;
 }
 
+static char *llvm_comdat_name(char *name) {
+  return format("$%s", llvm_global_name(name) + 1);
+}
+
 static Obj *llvm_find_global(char *name) {
   for (Obj *obj = llvm_prog; obj; obj = obj->next)
     if (!strcmp(obj->name, name))
@@ -1304,7 +1308,28 @@ static void llvm_bytes(char *data, int offset, int len) {
 // Use exact byte storage for data objects. A packed collection of byte runs
 // and pointer constants also preserves the frontend's relocation offsets.
 // Opaque pointers allow scalar/array lvalues to access this storage normally.
+static int llvm_reloc_size(Relocation *rel) {
+  return rel->size ? rel->size : 8;
+}
+
+// Section/COMDAT placement of linker-visible PPC dispatch data.
+static void llvm_global_placement(Obj *obj) {
+  if (obj->section)
+    fprintf(llvm_out, ", section \"%s\"", obj->section);
+  if (obj->comdat)
+    fprintf(llvm_out, ", comdat(%s)", llvm_comdat_name(obj->comdat));
+}
+
 static void llvm_global(Obj *obj) {
+  if (obj->alias_of) {
+    Obj *target = llvm_find_global(obj->alias_of);
+    if (!target)
+      llvm_unsupported(obj->tok, "an alias of an unknown symbol");
+    llvm_reference(target);
+    llvm_print("%s = %salias i8, ptr %s", llvm_global_name(obj->name),
+               obj->is_weak ? "weak " : "", llvm_global_name(target->name));
+    return;
+  }
   if (obj->is_tls)
     llvm_unsupported(obj->tok, "thread-local storage");
   llvm_check_object(obj->ty, obj->tok);
@@ -1312,7 +1337,9 @@ static void llvm_global(Obj *obj) {
     llvm_unsupported(obj->tok, "incomplete object definitions");
   int size = obj->ty->size;
   char *name = llvm_global_name(obj->name);
+  // PPC objects whose tags are in their data are weak instead of common.
   char *linkage = obj->is_static ? "internal " :
+                  obj->is_weak ? "weak " :
                   (opt_fcommon && obj->is_tentative ? "common " : "");
   if (obj->is_readonly) {
     // Preserve the natural pointer-array type of compiler-owned catalogs;
@@ -1339,15 +1366,15 @@ static void llvm_global(Obj *obj) {
     fprintf(llvm_out, "<{ ");
     bool first = true;
     for (Relocation *rel = obj->rel; rel; rel = rel->next) {
-      if (rel->offset < pos || rel->offset + 8 > size)
+      if (rel->offset < pos || rel->offset + llvm_reloc_size(rel) > size)
         llvm_unsupported(obj->tok, "this data relocation");
       if (pos != rel->offset) {
         fprintf(llvm_out, "%s[%d x i8]", first ? "" : ", ", rel->offset - pos);
         first = false;
       }
-      fprintf(llvm_out, "%sptr", first ? "" : ", ");
+      fprintf(llvm_out, "%s%s", first ? "" : ", ", llvm_reloc_size(rel) == 4 ? "i32" : "ptr");
       first = false;
-      pos = rel->offset + 8;
+      pos = rel->offset + llvm_reloc_size(rel);
     }
     if (pos != size)
       fprintf(llvm_out, ", [%d x i8]", size - pos);
@@ -1364,10 +1391,15 @@ static void llvm_global(Obj *obj) {
       if (!target)
         llvm_unsupported(obj->tok, "a relocation to an unknown symbol");
       llvm_reference(target);
-      fprintf(llvm_out, "%sptr getelementptr (i8, ptr %s, i64 %ld)",
-              first ? "" : ", ", llvm_global_name(target->name), rel->addend);
+      if (llvm_reloc_size(rel) == 4)
+        // A 32-bit absolute value, e.g. a PPC tag __pp_tagval_<X>.
+        fprintf(llvm_out, "%si32 ptrtoint (ptr getelementptr (i8, ptr %s, i64 %ld) to i32)",
+                first ? "" : ", ", llvm_global_name(target->name), rel->addend);
+      else
+        fprintf(llvm_out, "%sptr getelementptr (i8, ptr %s, i64 %ld)",
+                first ? "" : ", ", llvm_global_name(target->name), rel->addend);
       first = false;
-      pos = rel->offset + 8;
+      pos = rel->offset + llvm_reloc_size(rel);
     }
     if (pos != size) {
       fprintf(llvm_out, ", [%d x i8] ", size - pos);
@@ -1375,6 +1407,7 @@ static void llvm_global(Obj *obj) {
     }
     fprintf(llvm_out, " }>");
   }
+  llvm_global_placement(obj);
   llvm_print(", align %d", MAX(1, obj->align));
 }
 
@@ -1465,33 +1498,38 @@ static void llvm_function(Obj *fn) {
   llvm_print("}");
 }
 
-// PPC runtime registration is already ordinary AST. Preserve its existing
-// phase priorities when LLVM emits the ELF constructor/destructor arrays.
-static void llvm_initializers(Obj *prog, bool destructors) {
+// COMDAT groups and the retained list of linker-visible PPC dispatch data.
+static void llvm_comdats(Obj *prog) {
+  for (Obj *obj = prog; obj; obj = obj->next) {
+    if (!obj->comdat || !obj->is_definition)
+      continue;
+    bool seen = false;
+    for (Obj *prev = prog; prev != obj; prev = prev->next)
+      if (prev->comdat && prev->is_definition && !strcmp(prev->comdat, obj->comdat))
+        seen = true;
+    if (!seen)
+      llvm_print("%s = comdat any", llvm_comdat_name(obj->comdat));
+  }
+}
+
+static void llvm_used(Obj *prog) {
   int count = 0;
-  for (Obj *fn = prog; fn; fn = fn->next)
-    if (fn->is_function && fn->is_definition &&
-        (destructors ? fn->fini_priority : fn->init_priority))
+  for (Obj *obj = prog; obj; obj = obj->next)
+    if (obj->is_used && obj->is_definition)
       count++;
   if (!count)
     return;
-  llvm_print("@llvm.global_%s = appending global [%d x { i32, ptr, ptr }] [",
-             destructors ? "dtors" : "ctors", count);
+  fprintf(llvm_out, "@llvm.used = appending global [%d x ptr] [", count);
   int index = 0;
-  for (Obj *fn = prog; fn; fn = fn->next) {
-    int priority = destructors ? fn->fini_priority : fn->init_priority;
-    if (!fn->is_function || !fn->is_definition || !priority)
-      continue;
-    llvm_reference(fn);
-    llvm_print("  { i32, ptr, ptr } { i32 %d, ptr %s, ptr null }%s",
-               priority, llvm_global_name(fn->name), ++index == count ? "" : ",");
-  }
-  llvm_print("]");
+  for (Obj *obj = prog; obj; obj = obj->next)
+    if (obj->is_used && obj->is_definition)
+      fprintf(llvm_out, "%sptr %s", index++ ? ", " : "", llvm_global_name(obj->name));
+  llvm_print("], section \"llvm.metadata\"");
 }
 
 // Named metadata survives llvm-as/dis/link. Function/table operands are real
 // references, not symbol-name strings, so llvm-link can rename private names.
-// This is descriptive only: runtime registration and guards are unchanged.
+// This is descriptive only: the dispatch tables themselves are built by lld.
 static char *llvm_metadata_string(char *s) {
   char *buf;
   size_t len;
@@ -1542,9 +1580,6 @@ static void llvm_dispatch_metadata(void) {
               id++, source, name, i, llvm_metadata_string(base->ppc_name), kind,
               extent, base->size, base->align, llvm_metadata_string(labels));
     }
-    for (PpcDispatchRuntimeInfo *r = info->runtime; r; r = r->next)
-      fprintf(out, "!%d = !{!\"ppchibicc.dispatch.v2\", !\"runtime\", %s, %s, !\"%s\", ptr %s}\n",
-              id++, source, name, r->role, llvm_global_name(r->fn->name));
     for (PpcDispatchHandlerInfo *h = info->handlers; h; h = h->next) {
       char *coordinate = h->is_default ? "*" : "";
       if (!h->is_default)
@@ -1580,12 +1615,12 @@ void codegen_llvm(Obj *prog, FILE *out) {
   llvm_print("target datalayout = \"e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128\"");
   llvm_print("target triple = \"x86_64-pc-linux-gnu\"");
 
+  llvm_comdats(prog);
   for (Obj *obj = prog; obj; obj = obj->next) {
     if (!obj->is_function && obj->is_definition)
       llvm_global(obj);
   }
-  llvm_initializers(prog, false);
-  llvm_initializers(prog, true);
+  llvm_used(prog);
   for (Obj *fn = prog; fn; fn = fn->next)
     if (fn->is_function && fn->is_definition && fn->is_live && !fn->is_static)
       llvm_function(fn);
@@ -1604,6 +1639,15 @@ void codegen_llvm(Obj *prog, FILE *out) {
       }
   } while (progress);
 
+  // Metadata operands are real references and need declarations too.
+  for (PpcDispatchInfo *info = ppc_dispatch_info(); info; info = info->next) {
+    if (!info->all_closed)
+      continue;
+    llvm_reference(info->table);
+    for (PpcDispatchHandlerInfo *h = info->handlers; h; h = h->next)
+      llvm_reference(h->fn);
+  }
+
   for (LlvmRef *ref = llvm_refs; ref; ref = ref->next) {
     Obj *obj = ref->obj;
     if (obj->is_definition)
@@ -1612,8 +1656,8 @@ void codegen_llvm(Obj *prog, FILE *out) {
       llvm_unsupported(obj->tok, "thread-local storage");
     if (!obj->is_function) {
       llvm_check_object(obj->ty, obj->tok);
-      llvm_print("%s = external global [%d x i8]", llvm_global_name(obj->name),
-                 MAX(0, obj->ty->size));
+      llvm_print("%s = %s global [%d x i8]", llvm_global_name(obj->name),
+                 obj->is_weak ? "extern_weak" : "external", MAX(0, obj->ty->size));
       continue;
     }
     llvm_check_signature(obj->ty, obj->tok);

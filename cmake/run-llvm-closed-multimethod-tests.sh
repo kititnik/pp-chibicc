@@ -74,7 +74,8 @@ for mode in runtime table switch; do
     done
   done
 done
-# An opaque unit's error stub must not hide a real closed-family hole.
+# An opaque unit must not hide a real closed-family hole: lld rejects the
+# incomplete table at link time, in every object order.
 for other in native llvm; do
   for order in phq pqh hpq hqp qph qhp; do
     set --
@@ -86,11 +87,8 @@ for other in native llvm; do
       esac
     done
     exe=$result_dir/missing-$other-$order.exe
-    "$host_cc" "$@" -o "$exe"
-    if "$exe" >"$exe.stdout" 2>"$exe.stderr"; then fail 'missing default reached main'; else status=$?; fi
-    [ "$status" -eq 134 ] || fail "missing default failed with $status"
-    [ ! -s "$exe.stdout" ] || fail 'missing default produced main output'
-    grep -Fq 'PPC completeness error: missing handler for multi_remote table slot 0' "$exe.stderr" || fail 'missing pre-main completeness diagnostic'
+    if "$host_cc" "$@" -o "$exe" 2>"$exe.stderr"; then fail 'incomplete closed table linked'; fi
+    grep -Fq 'no handler for multi_remote<' "$exe.stderr" || fail 'missing link-time completeness diagnostic'
   done
 done
 echo 'LLVM closed multimethod tests passed'

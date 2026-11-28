@@ -140,8 +140,6 @@ struct Obj {
   bool is_function;
   bool is_definition;
   bool is_static;
-  int init_priority;
-  int fini_priority;
 
   // Global variable
   bool is_tentative;
@@ -149,6 +147,13 @@ struct Obj {
   bool is_readonly; // Compiler-owned immutable dispatch catalogs
   char *init_data;
   Relocation *rel;
+
+  // Linker-visible PPC dispatch data (see linker-checks/FORMAT.md).
+  char *section;   // Explicit ELF section name
+  char *comdat;    // COMDAT group signature
+  bool is_weak;    // Weak definition, or weak reference if not a definition
+  bool is_used;    // Must be kept by optimizers and the linker
+  char *alias_of;  // Global alias for this symbol
 
   // Function
   bool is_inline;
@@ -176,13 +181,6 @@ struct PpcDispatchHandlerInfo {
   bool is_default;
 };
 
-typedef struct PpcDispatchRuntimeInfo PpcDispatchRuntimeInfo;
-struct PpcDispatchRuntimeInfo {
-  PpcDispatchRuntimeInfo *next;
-  char *role;
-  Obj *fn;
-};
-
 typedef struct PpcDispatchInfo PpcDispatchInfo;
 struct PpcDispatchInfo {
   PpcDispatchInfo *next;
@@ -193,7 +191,6 @@ struct PpcDispatchInfo {
   int arity;
   bool all_closed;
   PpcDispatchHandlerInfo *handlers;
-  PpcDispatchRuntimeInfo *runtime;
 };
 
 PpcDispatchInfo *ppc_dispatch_info(void);
@@ -207,6 +204,7 @@ struct Relocation {
   int offset;
   char **label;
   long addend;
+  int size; // 8 (also when 0) or 4 for a 32-bit absolute value
 };
 
 // AST node
@@ -414,8 +412,6 @@ struct Type {
   Member *ppc_default_spec;
   Member *ppc_specs;
   char *ppc_name;
-  Obj *ppc_count_var;
-  Obj *ppc_spec_ptr_tags_var;
 
   // A PPC specialization type such as `struct Figure.triangle` is
   // represented as a normal struct type derived from its generalization.
@@ -456,7 +452,9 @@ struct Member {
   bool is_ppc_tag;
   Type *ppc_tag_base; // Owning family, also on specialization-list members
   int ppc_index;
-  Obj *ppc_tag_var;
+  // "<Gen>__<spec>": the spec record __pp_marker_<X> and its link-time
+  // tag __pp_tagval_<X>. NULL for tag 0.
+  char *ppc_marker;
 
   // Bitfield: offset is the first occupied byte, bit_offset is within it.
   bool is_bitfield;

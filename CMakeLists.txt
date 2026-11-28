@@ -8,6 +8,18 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_BINARY_DIR)
 endif()
 
 set(CMAKE_C_STANDARD 11)
+
+# PPC dispatch tables are built by the PP extension of lld (non-PIE only).
+set(PPCHIBICC_PPC_LINK_FLAGS -no-pie -fuse-ld=lld CACHE STRING
+  "Host compiler flags for linking objects with PPC dispatch data")
+# Host C compiler for test scripts that link PPC objects themselves.
+set(PPCHIBICC_PPC_HOST_CC "${CMAKE_BINARY_DIR}/ppc-host-cc")
+string(REPLACE ";" " " ppc_link_flags "${PPCHIBICC_PPC_LINK_FLAGS}")
+file(WRITE "${CMAKE_BINARY_DIR}/CMakeFiles/ppc-host-cc"
+  "#!/bin/sh\nexec \"${CMAKE_C_COMPILER}\" ${ppc_link_flags} \"$@\"\n")
+file(COPY "${CMAKE_BINARY_DIR}/CMakeFiles/ppc-host-cc" DESTINATION "${CMAKE_BINARY_DIR}"
+  FILE_PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE
+                   WORLD_READ WORLD_EXECUTE)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
 
@@ -101,7 +113,7 @@ function(add_ppc_test_binaries suite compiler compiler_dependency output_dir out
 
     add_custom_command(
       OUTPUT "${test_executable}"
-      COMMAND "${CMAKE_C_COMPILER}" -pthread -o "${test_executable}"
+      COMMAND "${CMAKE_C_COMPILER}" ${PPCHIBICC_PPC_LINK_FLAGS} -pthread -o "${test_executable}"
               "${test_object}" -xc "${CMAKE_SOURCE_DIR}/test/common"
       DEPENDS "${test_object}" "${CMAKE_SOURCE_DIR}/test/common"
       COMMENT "Linking ${suite} test ${test_name}"
@@ -141,7 +153,7 @@ function(add_ppc_test_binaries suite compiler compiler_dependency output_dir out
   set(multifile_executable "${multifile_dir}/ppc-multifile.exe")
   add_custom_command(
     OUTPUT "${multifile_executable}"
-    COMMAND "${CMAKE_C_COMPILER}" -pthread -o "${multifile_executable}"
+    COMMAND "${CMAKE_C_COMPILER}" ${PPCHIBICC_PPC_LINK_FLAGS} -pthread -o "${multifile_executable}"
             ${multifile_objects} -xc "${CMAKE_SOURCE_DIR}/test/common"
     DEPENDS ${multifile_objects} "${CMAKE_SOURCE_DIR}/test/common"
     COMMENT "Linking ${suite} multifile test"
@@ -323,7 +335,7 @@ function(add_llvm_target target script compiler dependency output_name descripti
   if(tools_found)
     add_custom_target(${target}
       COMMAND "${CMAKE_SOURCE_DIR}/${script}"
-              "${CMAKE_SOURCE_DIR}" "${compiler}" "${CMAKE_C_COMPILER}"
+              "${CMAKE_SOURCE_DIR}" "${compiler}" "${PPCHIBICC_PPC_HOST_CC}"
               "${PPCHIBICC_LLVM_AS}" "${PPCHIBICC_LLVM_OPT}"
               "${PPCHIBICC_LLVM_LLC}" "${CMAKE_BINARY_DIR}/${output_name}" ${ARGN}
       DEPENDS ${dependency}
@@ -476,7 +488,7 @@ if(PPCHIBICC_STAGE2_BACKEND STREQUAL "llvm")
       COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/cmake/llvm-selfhost-report.py"
               --source-dir "${CMAKE_SOURCE_DIR}" --build-dir "${CMAKE_BINARY_DIR}"
               --seed-compiler "$<TARGET_FILE:ppchibicc_stage1>"
-              --host-cc "${CMAKE_C_COMPILER}"
+              --host-cc "${PPCHIBICC_PPC_HOST_CC}"
               --llvm-as "${PPCHIBICC_LLVM_AS}" --llvm-opt "${PPCHIBICC_LLVM_OPT}"
               --llvm-llc "${PPCHIBICC_LLVM_LLC}"
               --optimization "${PPCHIBICC_STAGE2_LLVM_OPTIMIZATION}"

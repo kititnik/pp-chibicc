@@ -33,6 +33,16 @@ expect_run_fail() {
     check "$name"
 }
 
+# PPC dispatch tables are built by lld: an incomplete table fails the link.
+expect_link_fail() {
+    name=$1
+    message=$2
+    cat > $tmp/fail.c
+    $chibicc -Iinclude -Itest -o $tmp/fail $tmp/fail.c >/dev/null 2>$tmp/fail.err
+    [ $? -ne 0 ] && grep -Fq "$message" $tmp/fail.err
+    check "$name"
+}
+
 expect_ppc_assign_fail() {
     name=$1
     stmt=$2
@@ -787,7 +797,7 @@ int main() {
   return *(int *)e;
 }
 EOF
-expect_run_fail 'PPC rejects incomplete const handler table' <<'EOF'
+expect_link_fail 'PPC rejects incomplete const handler table' 'no handler for ClosedSwitchCode<off>' <<'EOF'
 typedef struct ClosedSwitch {} case { void on; void off; } const ClosedSwitch;
 int ClosedSwitchCode<ClosedSwitch *s>() = 0;
 int ClosedSwitchCode<ClosedSwitch.void *s>() { return 0; }
@@ -796,7 +806,7 @@ int main() {
   return 0;
 }
 EOF
-expect_run_fail 'PPC rejects incomplete const multimethod table' <<'EOF'
+expect_link_fail 'PPC rejects incomplete const multimethod table' 'no handler for ClosedBitPair<one, one>' <<'EOF'
 typedef struct ClosedBit {} case { void one; } const ClosedBit;
 int ClosedBitPair<ClosedBit *a, ClosedBit *b>() = 0;
 int ClosedBitPair<ClosedBit.void *a, ClosedBit.void *b>() { return 0; }

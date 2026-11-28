@@ -77,12 +77,10 @@ struct PpcFunc {
   Type *generic_func_ty;
   Type *fnptr_ty;
   Obj *table_var;
-  Obj *default_fn;
   Obj *candidates;
   Obj **targets;
   int target_count;
   PpcHandler *handlers;
-  PpcDispatchRuntimeInfo *runtime;
 };
 
 typedef struct PpcCall PpcCall;
@@ -197,6 +195,9 @@ static Initializer *initializer(Token **rest, Token *tok, Type *ty, Type **new_t
 static Node *lvar_initializer(Token **rest, Token *tok, Obj *var);
 static Initializer *gvar_initializer(Token **rest, Token *tok, Obj *var);
 static Node *ppc_tag_value(Member *mem, Token *tok);
+static Obj *ppc_link_sym(char *name, Type *ty);
+static void write_buf(char *buf, uint64_t val, int sz);
+static char *ppc_type_name(Type *ty);
 static Node *ppc_tag_initializer(Obj *var, Token *tok);
 static Node *ppc_vla_tag_initializer(Obj *var, Token *tok);
 static void ppc_gvar_tag_initializer(Obj *var, Initializer *init, Token *tok);
@@ -1687,17 +1688,6 @@ static Obj *new_generated_lvar(Obj **list, Type *ty) {
   return var;
 }
 
-static Obj *new_generated_func(char *name, Type *ty, int priority) {
-  Obj *fn = new_gvar(name, ty);
-  fn->is_function = true;
-  fn->is_definition = true;
-  fn->is_static = true;
-  fn->is_root = true;
-  fn->is_live = true;
-  fn->init_priority = priority;
-  return fn;
-}
-
 static Node *new_block_node(Node *body, Token *tok) {
   Node *node = new_node(ND_BLOCK, tok);
   node->body = body;
@@ -1705,7 +1695,7 @@ static Node *new_block_node(Node *body, Token *tok) {
 }
 
 static bool ppc_constant_tag(Member *mem) {
-  return !mem->ppc_tag_var ||
+  return !mem->ppc_marker ||
          (mem->ppc_tag_base && mem->ppc_tag_base->is_ppc_const_generalization);
 }
 
@@ -1713,9 +1703,19 @@ static int ppc_declared_tag(Member *mem) {
   return mem->is_ppc_tag ? mem->ppc_index : mem->idx;
 }
 
+static char *ppc_tagval_name(Member *mem) {
+  return format("__pp_tagval_%s", mem->ppc_marker);
+}
+
+// An open-family tag is the position of its pp_specs_ record, known only to
+// the linker. lld defines the absolute symbol __pp_tagval_<X> = tag, so the
+// symbol's address is the tag value.
 static Node *ppc_tag_value(Member *mem, Token *tok) {
-  if (!ppc_constant_tag(mem))
-    return new_var_node(mem->ppc_tag_var, tok);
+  if (!ppc_constant_tag(mem)) {
+    Obj *sym = ppc_link_sym(ppc_tagval_name(mem), ty_char);
+    Node *addr = new_unary(ND_ADDR, new_var_node(sym, tok), tok);
+    return new_cast(new_cast(addr, ty_long), ty_int);
+  }
   return new_num(ppc_declared_tag(mem), tok);
 }
 
@@ -1929,27 +1929,54 @@ static bool ppc_initializer_has_enum_feature(Initializer *init, bool runtime_onl
   return false;
 }
 
+// A tag in static storage is a constant: a closed index or the address of the
+// absolute symbol __pp_tagval_<X> that lld defines. Either way it is written
+// into the object's data, with no startup constructor.
+static Relocation *ppc_write_static_tag(Relocation *cur, Member *tag, char *buf, int offset) {
+  if (ppc_constant_tag(tag)) {
+    write_buf(buf + offset, ppc_declared_tag(tag), ty_int->size);
+    return cur;
+  }
+  Relocation *rel = calloc(1, sizeof(Relocation));
+  rel->offset = offset;
+  rel->label = calloc(1, sizeof(char *));
+  *rel->label = ppc_link_sym(ppc_tagval_name(tag), ty_char)->name;
+  rel->size = ty_int->size;
+  cur->next = rel;
+  return rel;
+}
+
+static Relocation *ppc_write_static_tags(Relocation *cur, Type *ty, char *buf, int offset) {
+  if (ty->kind == TY_ARRAY) {
+    for (int i = 0; i < ty->array_len; i++)
+      cur = ppc_write_static_tags(cur, ty->base, buf, offset + ty->base->size * i);
+    return cur;
+  }
+  if (ty->kind != TY_STRUCT)
+    return cur;
+  for (Member *mem = ty->members; mem; mem = mem->next) {
+    if (mem->is_ppc_tag)
+      cur = ppc_write_static_tag(cur, mem, buf, offset + mem->offset);
+    else
+      cur = ppc_write_static_tags(cur, mem->ty, buf, offset + mem->offset);
+  }
+  return cur;
+}
+
+// An initializer already wrote its tags (write_gvar_data). Without one the
+// object gets data instead of .bss. A tentative definition stays tentative
+// for scan_globals, but is emitted as a weak data definition: that keeps C
+// common-symbol merging across units with nonzero contents.
 static void ppc_gvar_tag_initializer(Obj *var, Initializer *init, Token *tok) {
-  // Explicit closed initializers already contain their tags in .data.
-  // Retain startup initialization for tentative/static zero-initialized
-  // objects, preserving C common-symbol merging across translation units.
-  if (!ppc_type_has_tag(var->ty, init != NULL) &&
-      !ppc_initializer_has_enum_feature(init, true))
+  if (init || !ppc_type_has_tag(var->ty, false))
     return;
-
-  static int id = 0;
-  Obj *fn = new_generated_func(format("__ppc_ctor_401_gvar_%d", id++),
-                               func_type(ty_void), 401);
-
-  Obj *locals = NULL;
-  fn->alloca_bottom = new_generated_lvar(&locals, pointer_to(ty_char));
-
-  InitDesg var_desg = {NULL, 0, NULL, var};
-  Node *stmt = new_expr_stmt_node(ppc_tag_initializer2(var->ty, &var_desg, tok, init), tok);
-
-  fn->body = new_block_node(stmt, tok);
-  fn->locals = locals;
-  add_type(fn->body);
+  Relocation head = {};
+  char *buf = calloc(1, var->ty->size);
+  ppc_write_static_tags(&head, var->ty, buf, 0);
+  var->init_data = buf;
+  var->rel = head.next;
+  if (var->is_tentative && !var->is_static && opt_fcommon)
+    var->is_weak = true;
 }
 
 static void write_bitfield(char *buf, Member *mem, Node *expr) {
@@ -1990,8 +2017,7 @@ write_gvar_data(Relocation *cur, Initializer *init, Type *ty, char *buf, int off
     for (Member *mem = ty->members; mem; mem = mem->next) {
       if (mem->is_ppc_tag) {
         Member *tag = init->ppc_enum_feature ? init->ppc_enum_feature : mem;
-        write_buf(buf + offset + mem->offset,
-                  ppc_constant_tag(tag) ? ppc_declared_tag(tag) : 0, mem->ty->size);
+        cur = ppc_write_static_tag(cur, tag, buf, offset + mem->offset);
         continue;
       }
 
@@ -3604,13 +3630,36 @@ static Member *ppc_tag_member(Type *ty) {
   return NULL;
 }
 
-static Obj *new_ppc_common_var(char *name, Type *ty) {
-  Obj *var = new_gvar(name, ty);
-  var->is_static = false;
-  var->is_definition = true;
-  var->is_tentative = true;
-  var->init_data = NULL;
+// Symbols of the linker-built PPC tables (linker-checks/FORMAT.md). Each one
+// is declared once per unit, outside any C scope.
+static HashMap ppc_link_syms;
+
+static Obj *ppc_link_sym(char *name, Type *ty) {
+  Obj *var = hashmap_get(&ppc_link_syms, name);
+  if (var)
+    return var;
+  var = calloc(1, sizeof(Obj));
+  var->name = name;
+  var->ty = ty;
+  var->align = ty->align;
+  var->next = globals;
+  globals = var;
+  hashmap_put(&ppc_link_syms, name, var);
   return var;
+}
+
+// &__start_<section> or &__stop_<section>, defined by the linker.
+static Node *ppc_section_bound(char *bound, char *section, Type *elem, Token *tok) {
+  Obj *sym = ppc_link_sym(format("__%s_%s", bound, section), array_of(elem, 0));
+  return new_var_node(sym, tok);
+}
+
+static char *ppc_specs_section(Type *base) {
+  char *name = ppc_type_name(base);
+  // Section names are C identifiers, otherwise there is no __start_/__stop_.
+  if (name[0] == '.')
+    error("PPC generalization used across units must be named");
+  return format("pp_specs_%s", name);
 }
 
 static void remember_ppc_gen(Type *ty, Token *tok) {
@@ -3639,18 +3688,14 @@ static char *ppc_named_coord(char *prefix, Token *name) {
   return format("%s_%.*s", prefix, name->len, name->loc);
 }
 
-static void ensure_ppc_count_var(Type *ty) {
-  if (!ty->ppc_count_var)
-    ty->ppc_count_var =
-      new_ppc_common_var(format("__ppc_%s_count", ppc_type_name(ty)), ty_int);
+// Tag 0 is the generalization itself (".void") or its named default.
+static char *ppc_zero_spec_name(Type *base) {
+  Member *zero = base->ppc_default_spec;
+  return zero ? format("%.*s", zero->name->len, zero->name->loc) : "void";
 }
 
-static void ensure_ppc_spec_ptr_tags_var(Type *ty) {
-  ensure_ppc_count_var(ty);
-  if (!ty->ppc_spec_ptr_tags_var)
-    ty->ppc_spec_ptr_tags_var =
-      new_ppc_common_var(format("__ppc_%s_spec_ptr_tags", ppc_type_name(ty)),
-                         pointer_to(ty_int));
+static char *ppc_zero_marker(Type *base) {
+  return format("%s__%s", ppc_type_name(base), ppc_zero_spec_name(base));
 }
 
 static void renumber_members(Type *ty) {
@@ -3835,7 +3880,7 @@ static Type *ppc_void_specialization_type(Type *base, Token *name) {
     cur = cur->next = copy_member(mem);
     if (cur->is_ppc_tag) {
       cur->ppc_index = 0;
-      cur->ppc_tag_var = NULL;
+      cur->ppc_marker = NULL;
     }
     cur->idx = idx++;
   }
@@ -3860,12 +3905,11 @@ static void append_ppc_default_spec(Type *base, Member *spec) {
 
   base->is_ppc_generalization = true;
   ensure_ppc_tag_member(base);
-  ensure_ppc_count_var(base);
   remember_ppc_gen(base, spec->tok);
 
   spec->idx = 0;
   spec->ppc_ty = NULL;
-  spec->ppc_tag_var = NULL;
+  spec->ppc_marker = NULL;
   spec->next = NULL;
 
   base->ppc_default_spec = spec;
@@ -3884,7 +3928,6 @@ static void append_ppc_specs(Type *base, Member *specs) {
     error_tok(specs->tok, "cannot extend const PPC generalization");
   base->is_ppc_generalization = true;
   ensure_ppc_tag_member(base);
-  ensure_ppc_count_var(base);
   remember_ppc_gen(base, specs ? specs->tok : NULL);
 
   if (base->is_ppc_enum_generalization && !ppc_specs_are_void(specs))
@@ -3911,10 +3954,8 @@ static void append_ppc_specs(Type *base, Member *specs) {
     mem->idx = idx++;
     mem->ppc_tag_base = base;
     mem->ppc_ty = NULL;
-    mem->ppc_tag_var =
-      new_ppc_common_var(format("__ppc_%s_%.*s_tag", ppc_type_name(base),
-                                mem->name->len, mem->name->loc),
-                         ty_int);
+    mem->ppc_marker = format("%s__%.*s", ppc_type_name(base),
+                             mem->name->len, mem->name->loc);
   }
 
   *tail = specs;
@@ -3984,7 +4025,7 @@ static Type *ppc_direct_specialization_type(Type *base, Token *name) {
     cur = cur->next = copy_member(mem);
     if (cur->is_ppc_tag) {
       cur->ppc_index = spec->idx;
-      cur->ppc_tag_var = spec->ppc_tag_var;
+      cur->ppc_marker = spec->ppc_marker;
     }
     cur->idx = idx++;
   }
@@ -4988,7 +5029,6 @@ static Type *assume_external_ppc_generalization(Type *ty, Token *tok) {
     error_tok(tok, "PPC forward generalization must be a named struct");
 
   ty->is_ppc_generalization = true;
-  ensure_ppc_count_var(ty);
   return ty;
 }
 
@@ -5309,12 +5349,6 @@ static Obj *get_calloc_func(void) {
   return get_lib_func("calloc", ty);
 }
 
-static Obj *get_free_func(void) {
-  Type *ty = func_type(ty_void);
-  ty->params = copy_type(pointer_to(ty_void));
-  return get_lib_func("free", ty);
-}
-
 static Obj *get_dprintf_func(void) {
   Type *ty = func_type(ty_int);
   Type *p1 = copy_type(ty_int);
@@ -5536,7 +5570,6 @@ static Type *ppc_generalization_arg(Token *tok, Type *ty, char *name) {
   if (ty->kind != TY_STRUCT || !ty->is_ppc_generalization)
     error_tok(tok, "%s expects a PPC generalization type", name);
 
-  ensure_ppc_count_var(ty);
   remember_ppc_gen(ty, tok);
   return ty;
 }
@@ -5551,7 +5584,6 @@ static Node *ppc_get_spec_ptr_expr(Token *tok, Type *ty, Node *idx) {
     error_tok(tok, "get_spec_ptr is not allowed outside a function");
 
   Type *base = ppc_generalization_arg(tok, ty, "get_spec_ptr");
-  ensure_ppc_spec_ptr_tags_var(base);
 
   Obj *idx_var = new_lvar("", ty_long);
 
@@ -5584,10 +5616,12 @@ static Node *ppc_get_spec_ptr_expr(Token *tok, Type *ty, Node *idx) {
   if_node->cond = cond;
   if_node->then = new_block_node(print, tok);
 
+  // pp_spectags_<Gen> parallels pp_specs_<Gen>: element i holds tag i, so
+  // it is a tag-only pseudo object of specialization i.
+  Node *carriers = ppc_section_bound("start", format("pp_spectags_%s", ppc_type_name(base)),
+                                     ty_int, tok);
   Node *ptr =
-    new_cast(new_add(new_var_node(base->ppc_spec_ptr_tags_var, tok),
-                     new_var_node(idx_var, tok), tok),
-             pointer_to(base));
+    new_cast(new_add(carriers, new_var_node(idx_var, tok), tok), pointer_to(base));
   Node *ret = new_expr_stmt_node(ptr, tok);
 
   assign_idx->next = if_node;
@@ -5727,18 +5761,24 @@ static Type *ppc_generic_func_type(PpcFunc *ppc_fn) {
   return ty;
 }
 
-static Obj *ppc_default_handler(PpcFunc *ppc_fn, Token *tok) {
+// A real all-general handler, e.g. Fn<struct Figure *f>() { ... }.
+static Obj *ppc_default_handler(PpcFunc *ppc_fn) {
   for (PpcHandler *handler = ppc_fn->handlers; handler; handler = handler->next)
     if (handler->is_default && !handler->is_abstract && handler->fn)
       return handler->fn;
+  return NULL;
+}
 
-  if (ppc_fn->default_fn)
-    return ppc_fn->default_fn;
-
-  Obj *fn = new_generated_func(format("__ppc_%s_default", ppc_fn->name),
-                               ppc_generic_func_type(ppc_fn), 0);
+// Diagnostic handler for uncovered cells of a function with an open or
+// opaque axis: a later module may still add specializations, so such holes
+// are reported when called, not at link time.
+static Obj *ppc_make_abort_stub(PpcFunc *ppc_fn, Token *tok) {
+  Obj *fn = new_gvar(format("__ppc_%s_default", ppc_fn->name), ppc_generic_func_type(ppc_fn));
+  fn->is_function = true;
+  fn->is_definition = true;
   fn->is_static = true;
-  fn->init_priority = 0;
+  fn->is_root = true;
+  fn->is_live = true;
 
   Obj *locals = NULL;
   Obj **params = calloc(ppc_fn->ppc_param_count, sizeof(Obj *));
@@ -5771,8 +5811,6 @@ static Obj *ppc_default_handler(PpcFunc *ppc_fn, Token *tok) {
   fn->body = new_block_node(print, tok);
   fn->locals = locals;
   add_type(fn->body);
-
-  ppc_fn->default_fn = fn;
   return fn;
 }
 
@@ -5782,23 +5820,14 @@ static Node *ppc_table_slot(Obj *table, Node *idx, Token *tok) {
   return new_unary(ND_DEREF, addr, tok);
 }
 
-static Node *ppc_cast_fnptr(Node *fn, Type *fnptr_ty) {
-  return new_cast(fn, fnptr_ty);
-}
-
+// Number of specializations including tag 0. Each pp_specs_ record is 16 bytes.
 static Node *ppc_extent_expr(Type *base, Token *tok) {
   if (base->is_ppc_const_generalization)
     return new_num(ppc_next_spec_index(base), tok);
-  return new_add(new_var_node(base->ppc_count_var, tok), new_num(1, tok), tok);
-}
-
-static Node *ppc_table_size_expr(PpcFunc *ppc_fn, Token *tok) {
-  Node *size = new_ulong(1, tok);
-
-  for (int i = 0; i < ppc_fn->ppc_param_count; i++)
-    size = new_binary(ND_MUL, size,
-                      new_cast(ppc_extent_expr(ppc_fn->base_tys[i], tok), ty_ulong), tok);
-  return size;
+  char *section = ppc_specs_section(base);
+  Node *bytes = new_sub(ppc_section_bound("stop", section, ty_char, tok),
+                        ppc_section_bound("start", section, ty_char, tok), tok);
+  return new_cast(new_binary(ND_DIV, bytes, new_num(16, tok), tok), ty_int);
 }
 
 static bool ppc_has_concrete_default_handler(PpcFunc *ppc_fn) {
@@ -5806,16 +5835,6 @@ static bool ppc_has_concrete_default_handler(PpcFunc *ppc_fn) {
     if (handler->is_default && !handler->is_abstract && handler->fn)
       return true;
   return false;
-}
-
-static bool ppc_needs_exhaustive_check(PpcFunc *ppc_fn) {
-  if (ppc_has_concrete_default_handler(ppc_fn))
-    return false;
-
-  for (int i = 0; i < ppc_fn->ppc_param_count; i++)
-    if (!ppc_fn->base_tys[i]->is_ppc_const_generalization)
-      return false;
-  return true;
 }
 
 static Node *ppc_mixed_index_expr(PpcFunc *ppc_fn, Node **tags, Token *tok) {
@@ -5829,174 +5848,8 @@ static Node *ppc_mixed_index_expr(PpcFunc *ppc_fn, Node **tags, Token *tok) {
   return idx;
 }
 
-static Node *ppc_handler_tag_expr(Type *param_ty, Token *tok) {
-  if (ppc_param_index(param_ty) == 0)
-    return new_num(0, tok);
-
-  Member *tag = ppc_tag_member(param_ty->base);
-  if (!tag || !tag->ppc_tag_var)
-    error_tok(tok, "PPC specialization has no runtime tag");
-  return ppc_tag_value(tag, tok);
-}
-
-static Node *ppc_handler_table_index(PpcFunc *ppc_fn, PpcHandler *handler, Token *tok) {
-  Node **tags = calloc(ppc_fn->ppc_param_count, sizeof(Node *));
-  int i = 0;
-
-  for (Type *param = handler->param_tys; param; param = param->next)
-    tags[i++] = ppc_handler_tag_expr(param, tok);
-
-  return ppc_mixed_index_expr(ppc_fn, tags, tok);
-}
-
-static void ppc_make_spec_ctor(Type *base, Member *spec) {
-  if (!spec->ppc_tag_var)
-    return;
-
-  static int id = 0;
-  Token *tok = spec->tok ? spec->tok : spec->name;
-  Obj *fn = new_generated_func(format("__ppc_ctor_101_spec_%d", id++),
-                               func_type(ty_void), 101);
-
-  Obj *locals = NULL;
-  fn->alloca_bottom = new_generated_lvar(&locals, pointer_to(ty_char));
-
-  Node *early_return = new_node(ND_RETURN, tok);
-  Node *if_node = new_node(ND_IF, tok);
-  if_node->cond = new_var_node(spec->ppc_tag_var, tok);
-  if_node->then = early_return;
-
-  // Retain shared metadata for units that see only an opaque forward
-  // declaration. Closed tags/counts must be independent of constructor order.
-  Node *count = base->is_ppc_const_generalization ? new_num(spec->idx, tok) :
-                new_var_node(base->ppc_count_var, tok);
-  Node *inc = new_binary(ND_ASSIGN, new_var_node(base->ppc_count_var, tok),
-                         base->is_ppc_const_generalization ?
-                         new_num(ppc_next_spec_index(base) - 1, tok) :
-                         new_add(new_var_node(base->ppc_count_var, tok), new_num(1, tok), tok),
-                         tok);
-  Node *set_tag = new_binary(ND_ASSIGN, new_var_node(spec->ppc_tag_var, tok), count, tok);
-
-  Node *stmt1 = if_node;
-  Node *stmt2 = new_expr_stmt_node(inc, tok);
-  Node *stmt3 = new_expr_stmt_node(set_tag, tok);
-  stmt1->next = stmt2;
-  stmt2->next = stmt3;
-
-  fn->body = new_block_node(stmt1, tok);
-  fn->locals = locals;
-  add_type(fn->body);
-}
-
-static void ppc_make_spec_ptr_tags_ctor(PpcGen *gen) {
-  Type *base = gen->ty;
-  if (!base->ppc_spec_ptr_tags_var)
-    return;
-
-  static int id = 0;
-  Token *tok = gen->tok;
-  Obj *fn = new_generated_func(format("__ppc_ctor_151_spec_ptr_tags_%d", id++),
-                               func_type(ty_void), 151);
-
-  Obj *locals = NULL;
-  fn->alloca_bottom = new_generated_lvar(&locals, pointer_to(ty_char));
-  Obj *i = new_generated_lvar(&locals, ty_int);
-
-  Node *early_return = new_node(ND_RETURN, tok);
-  Node *if_node = new_node(ND_IF, tok);
-  if_node->cond = new_var_node(base->ppc_spec_ptr_tags_var, tok);
-  if_node->then = early_return;
-
-  Node *arg1 = new_cast(ppc_extent_expr(base, tok), ty_ulong);
-  Node *arg2 = new_ulong(ty_int->size, tok);
-  arg1->next = arg2;
-  Node *calloc_call = new_func_call_node(get_calloc_func(), arg1, tok);
-  Node *alloc =
-    new_expr_stmt_node(new_binary(ND_ASSIGN,
-                                  new_var_node(base->ppc_spec_ptr_tags_var, tok),
-                                  new_cast(calloc_call, base->ppc_spec_ptr_tags_var->ty),
-                                  tok),
-                       tok);
-
-  Node *init = new_expr_stmt_node(new_binary(ND_ASSIGN, new_var_node(i, tok),
-                                             new_num(0, tok), tok),
-                                  tok);
-  Node *cond = new_binary(ND_LT, new_var_node(i, tok), ppc_extent_expr(base, tok), tok);
-  Node *inc = new_binary(ND_ASSIGN, new_var_node(i, tok),
-                         new_add(new_var_node(i, tok), new_num(1, tok), tok), tok);
-
-  Node *slot =
-    new_unary(ND_DEREF,
-              new_add(new_var_node(base->ppc_spec_ptr_tags_var, tok),
-                      new_var_node(i, tok), tok),
-              tok);
-  Node *fill = new_expr_stmt_node(new_binary(ND_ASSIGN, slot, new_var_node(i, tok), tok), tok);
-
-  Node *loop = new_node(ND_FOR, tok);
-  loop->init = init;
-  loop->cond = cond;
-  loop->inc = inc;
-  loop->then = new_block_node(fill, tok);
-  loop->brk_label = new_unique_name();
-  loop->cont_label = new_unique_name();
-
-  if_node->next = alloc;
-  alloc->next = loop;
-
-  fn->body = new_block_node(if_node, tok);
-  fn->locals = locals;
-  add_type(fn->body);
-}
-
-static void ppc_make_spec_ptr_tags_dtor(PpcGen *gen) {
-  Type *base = gen->ty;
-  if (!base->ppc_spec_ptr_tags_var)
-    return;
-
-  static int id = 0;
-  Token *tok = gen->tok;
-  Obj *fn = new_generated_func(format("__ppc_dtor_151_spec_ptr_tags_%d", id++),
-                               func_type(ty_void), 0);
-  fn->fini_priority = 151;
-
-  Obj *locals = NULL;
-  fn->alloca_bottom = new_generated_lvar(&locals, pointer_to(ty_char));
-
-  Node *early_return = new_node(ND_RETURN, tok);
-  Node *if_node = new_node(ND_IF, tok);
-  if_node->cond = new_unary(ND_NOT, new_var_node(base->ppc_spec_ptr_tags_var, tok), tok);
-  if_node->then = early_return;
-
-  Node *arg = new_cast(new_var_node(base->ppc_spec_ptr_tags_var, tok), pointer_to(ty_void));
-  Node *free_call = new_func_call_node(get_free_func(), arg, tok);
-  Node *free_stmt = new_expr_stmt_node(free_call, tok);
-  Node *clear =
-    new_expr_stmt_node(new_binary(ND_ASSIGN, new_var_node(base->ppc_spec_ptr_tags_var, tok),
-                                  new_num(0, tok), tok),
-                       tok);
-
-  if_node->next = free_stmt;
-  free_stmt->next = clear;
-
-  fn->body = new_block_node(if_node, tok);
-  fn->locals = locals;
-  add_type(fn->body);
-}
-
-static Node *ppc_table_failure(PpcFunc *family, char *message, Node *slots, Token *tok) {
-  char *fmt = format("PPC table error: %s for %s%s\n", message, family->name,
-                     slots ? " (slots %lu)" : "");
-  Obj *text = new_string_literal(fmt, array_of(ty_char, strlen(fmt) + 1));
-  Node *args = new_num(2, tok);
-  args->next = new_cast(new_var_node(text, tok), pointer_to(ty_char));
-  args->next->next = slots;
-  Node *print = new_expr_stmt_node(new_func_call_node(get_dprintf_func(), args, tok), tok);
-  print->next = new_expr_stmt_node(new_func_call_node(get_abort_func(), NULL, tok), tok);
-  return new_block_node(print, tok);
-}
-
-// Full runtime-table representability is independent of the tiny local
-// optimization catalog's 16-cell limit.
+// Table representability (also checked by lld) is independent of the tiny
+// local optimization catalog's 16-cell limit.
 static uint64_t ppc_closed_table_size(PpcFunc *family) {
   for (int i = 0; i < family->ppc_param_count; i++)
     if (!family->base_tys[i]->is_ppc_const_generalization)
@@ -6012,207 +5865,10 @@ static uint64_t ppc_closed_table_size(PpcFunc *family) {
   return slots;
 }
 
-static Obj *ppc_make_table_ctor(PpcFunc *ppc_fn) {
-  uint64_t closed_slots = ppc_closed_table_size(ppc_fn);
-  static int id = 0;
-  Token *tok = ppc_fn->name_tok;
-  Obj *fn = new_generated_func(format("__ppc_ctor_201_table_%d", id++),
-                               func_type(ty_void), 201);
-  Obj *locals = NULL;
-  fn->alloca_bottom = new_generated_lvar(&locals, pointer_to(ty_char));
-  Node *early_return = new_node(ND_RETURN, tok);
-  Node *if_node = new_node(ND_IF, tok);
-  if_node->cond = new_var_node(ppc_fn->table_var, tok);
-  if_node->then = early_return;
-  Obj *slots = new_generated_lvar(&locals, ty_ulong);
-  Obj *extent = new_generated_lvar(&locals, ty_ulong);
-  Node *last = if_node;
-  last = last->next = new_expr_stmt_node(new_binary(ND_ASSIGN,
-    new_var_node(slots, tok), new_ulong(closed_slots ? closed_slots : 1, tok), tok), tok);
-  for (int i = 0; !closed_slots && i < ppc_fn->ppc_param_count; i++) {
-    last = last->next = new_expr_stmt_node(new_binary(ND_ASSIGN,
-      new_var_node(extent, tok), new_cast(ppc_extent_expr(ppc_fn->base_tys[i], tok), ty_ulong), tok), tok);
-    Node *check = new_node(ND_IF, tok);
-    Node *zero = new_binary(ND_EQ, new_var_node(extent, tok), new_ulong(0, tok), tok);
-    Node *limit = new_binary(ND_DIV, new_ulong((uint64_t)-1 / 8, tok), new_var_node(extent, tok), tok);
-    check->cond = new_binary(ND_LOGOR, zero,
-      new_binary(ND_LT, limit, new_var_node(slots, tok), tok), tok);
-    check->then = ppc_table_failure(ppc_fn, "size overflow", NULL, tok);
-    last = last->next = check;
-    last = last->next = new_expr_stmt_node(new_binary(ND_ASSIGN, new_var_node(slots, tok),
-      new_binary(ND_MUL, new_var_node(slots, tok), new_var_node(extent, tok), tok), tok), tok);
-  }
-  Node *arg1 = new_var_node(slots, tok);
-  arg1->next = new_ulong(8, tok);
-  Node *alloc = new_binary(ND_ASSIGN, new_var_node(ppc_fn->table_var, tok),
-    new_cast(new_func_call_node(get_calloc_func(), arg1, tok), ppc_fn->table_var->ty), tok);
-  // Leave holes null until actual defaults and concrete handlers register.
-  last = last->next = new_expr_stmt_node(alloc, tok);
-  Node *failed = new_node(ND_IF, tok);
-  failed->cond = new_unary(ND_NOT, new_var_node(ppc_fn->table_var, tok), tok);
-  failed->then = ppc_table_failure(ppc_fn, "allocation failed", new_var_node(slots, tok), tok);
-  last->next = failed;
-  fn->body = new_block_node(if_node, tok);
-  fn->locals = locals;
-  add_type(fn->body);
-  return fn;
-}
-
-static Obj *ppc_make_fill_ctor(PpcFunc *ppc_fn, Obj *target, int priority) {
-  static int id = 0;
-  Token *tok = ppc_fn->name_tok;
-  Obj *fn = new_generated_func(format("__ppc_ctor_%d_fill_%d", priority, id++),
-                               func_type(ty_void), priority);
-  Obj *locals = NULL;
-  fn->alloca_bottom = new_generated_lvar(&locals, pointer_to(ty_char));
-  Obj *i = new_generated_lvar(&locals, ty_ulong);
-  Node *slot = ppc_table_slot(ppc_fn->table_var, new_var_node(i, tok), tok);
-  Node *fill = new_node(ND_IF, tok);
-  fill->cond = new_unary(ND_NOT, slot, tok);
-  fill->then = new_expr_stmt_node(new_binary(ND_ASSIGN,
-    ppc_table_slot(ppc_fn->table_var, new_var_node(i, tok), tok),
-    ppc_cast_fnptr(new_var_node(target, tok), ppc_fn->fnptr_ty), tok), tok);
-  Node *loop = new_node(ND_FOR, tok);
-  loop->init = new_expr_stmt_node(new_binary(ND_ASSIGN,
-    new_var_node(i, tok), new_ulong(0, tok), tok), tok);
-  loop->cond = new_binary(ND_LT, new_var_node(i, tok), ppc_table_size_expr(ppc_fn, tok), tok);
-  loop->inc = new_binary(ND_ASSIGN, new_var_node(i, tok),
-    new_add(new_var_node(i, tok), new_ulong(1, tok), tok), tok);
-  loop->then = fill;
-  loop->brk_label = new_unique_name();
-  loop->cont_label = new_unique_name();
-  fn->body = new_block_node(loop, tok);
-  fn->locals = locals;
-  target->is_root = true;
-  add_type(fn->body);
-  return fn;
-}
-
-static Obj *ppc_make_exhaustive_check_ctor(PpcFunc *ppc_fn) {
-  if (!ppc_needs_exhaustive_check(ppc_fn))
-    return NULL;
-
-  static int id = 0;
-  Token *tok = ppc_fn->name_tok;
-  Obj *fn = new_generated_func(format("__ppc_ctor_351_exhaustive_%d", id++),
-                               func_type(ty_void), 351);
-
-  Obj *locals = NULL;
-  fn->alloca_bottom = new_generated_lvar(&locals, pointer_to(ty_char));
-  Obj *i = new_generated_lvar(&locals, ty_long);
-
-  Node *init = new_expr_stmt_node(new_binary(ND_ASSIGN, new_var_node(i, tok),
-                                             new_num(0, tok), tok),
-                                  tok);
-  Node *cond = new_binary(ND_LT, new_var_node(i, tok),
-                          new_cast(ppc_table_size_expr(ppc_fn, tok), ty_long),
-                          tok);
-  Node *inc = new_binary(ND_ASSIGN, new_var_node(i, tok),
-                         new_add(new_var_node(i, tok), new_num(1, tok), tok), tok);
-
-  Node *missing = new_unary(ND_NOT,
-                            ppc_table_slot(ppc_fn->table_var, new_var_node(i, tok), tok),
-                            tok);
-
-  char *fmt = format("PPC completeness error: missing handler for %s table slot %%ld\n",
-                     ppc_fn->name);
-  Obj *fmt_var = new_string_literal(fmt, array_of(ty_char, strlen(fmt) + 1));
-
-  Node *args = new_num(2, tok);
-  args->next = new_cast(new_var_node(fmt_var, tok), pointer_to(ty_char));
-  args->next->next = new_var_node(i, tok);
-
-  Node *print = new_expr_stmt_node(new_func_call_node(get_dprintf_func(), args, tok), tok);
-  Node *abort = new_expr_stmt_node(new_func_call_node(get_abort_func(), NULL, tok), tok);
-  print->next = abort;
-
-  Node *if_node = new_node(ND_IF, tok);
-  if_node->cond = missing;
-  if_node->then = new_block_node(print, tok);
-
-  Node *loop = new_node(ND_FOR, tok);
-  loop->init = init;
-  loop->cond = cond;
-  loop->inc = inc;
-  loop->then = new_block_node(if_node, tok);
-  loop->brk_label = new_unique_name();
-  loop->cont_label = new_unique_name();
-
-  fn->body = new_block_node(loop, tok);
-  fn->locals = locals;
-  add_type(fn->body);
-  return fn;
-}
-
-static Obj *ppc_make_table_dtor(PpcFunc *ppc_fn) {
-  static int id = 0;
-  Token *tok = ppc_fn->name_tok;
-
-  Obj *fn = new_generated_func(format("__ppc_dtor_201_table_%d", id++),
-                               func_type(ty_void), 0);
-  fn->fini_priority = 201;
-
-  Obj *locals = NULL;
-  fn->alloca_bottom = new_generated_lvar(&locals, pointer_to(ty_char));
-
-  Node *early_return = new_node(ND_RETURN, tok);
-  Node *if_node = new_node(ND_IF, tok);
-  if_node->cond = new_unary(ND_NOT, new_var_node(ppc_fn->table_var, tok), tok);
-  if_node->then = early_return;
-
-  Node *arg = new_cast(new_var_node(ppc_fn->table_var, tok), pointer_to(ty_void));
-  Node *free_call = new_func_call_node(get_free_func(), arg, tok);
-  Node *free_stmt = new_expr_stmt_node(free_call, tok);
-  Node *clear =
-    new_expr_stmt_node(new_binary(ND_ASSIGN, new_var_node(ppc_fn->table_var, tok),
-                                  new_num(0, tok), tok),
-                       tok);
-
-  if_node->next = free_stmt;
-  free_stmt->next = clear;
-
-  fn->body = new_block_node(if_node, tok);
-  fn->locals = locals;
-  add_type(fn->body);
-  return fn;
-}
-
-static Obj *ppc_make_handler_ctor(PpcFunc *ppc_fn, PpcHandler *handler) {
-  if (handler->is_default || handler->is_abstract || !handler->fn)
-    return NULL;
-
-  static int id = 0;
-  Token *tok = handler->param_tys && handler->param_tys->name ?
-    handler->param_tys->name : ppc_fn->name_tok;
-  Type *fnptr_ty = pointer_to(ppc_generic_func_type(ppc_fn));
-
-  Obj *fn = new_generated_func(format("__ppc_ctor_301_handler_%d", id++),
-                               func_type(ty_void), 301);
-
-  Obj *locals = NULL;
-  fn->alloca_bottom = new_generated_lvar(&locals, pointer_to(ty_char));
-
-  Node *slot = ppc_table_slot(ppc_fn->table_var, ppc_handler_table_index(ppc_fn, handler, tok), tok);
-  Node *rhs = ppc_cast_fnptr(new_var_node(handler->fn, tok), fnptr_ty);
-  Node *stmt = new_expr_stmt_node(new_binary(ND_ASSIGN, slot, rhs, tok), tok);
-  handler->fn->is_root = true;
-
-  fn->body = new_block_node(stmt, tok);
-  fn->locals = locals;
-  add_type(fn->body);
-  return fn;
-}
-
-static void ppc_make_spec_ctors(Type *base, Member *spec) {
-  if (!spec)
-    return;
-  ppc_make_spec_ctors(base, spec->next);
-  ppc_make_spec_ctor(base, spec);
-}
-
 // Closed types do not close the registry of handlers. The local catalog is
-// immutable, but every optimized call guards it against the active runtime
-// slot. Another module (including native code) may still register a handler.
+// immutable, but every optimized call guards it against the linked table
+// cell: another module may define a concrete handler for a cell that the
+// local all-general default covers.
 // The limit is on the product of extents, not on each axis. Check before
 // multiplication so large/partly open grids cannot overflow or be optimized.
 static int ppc_closed_table_count(PpcFunc *family) {
@@ -6245,7 +5901,7 @@ static void ppc_make_candidates(PpcFunc *family) {
   // Defaults fill holes; concrete coordinates always take precedence,
   // independently of declaration/definition order in the source unit.
   if (ppc_has_concrete_default_handler(family)) {
-    Obj *fallback = ppc_default_handler(family, family->name_tok);
+    Obj *fallback = ppc_default_handler(family);
     for (int i = 0; i < count; i++)
       targets[i] = fallback;
   }
@@ -6381,7 +6037,6 @@ PpcDispatchInfo *ppc_dispatch_info(void) {
     tail->function_ty = ppc_generic_func_type(family);
     tail->bases = family->base_tys;
     tail->arity = family->ppc_param_count;
-    tail->runtime = family->runtime;
     for (PpcHandler *h = family->handlers; h; h = h->next) {
       if (h->is_abstract || !h->fn)
         continue;
@@ -6396,39 +6051,184 @@ PpcDispatchInfo *ppc_dispatch_info(void) {
   return head.next;
 }
 
-static void ppc_describe_runtime(PpcFunc *family, char *role, Obj *fn) {
-  if (!fn)
-    return;
-  PpcDispatchRuntimeInfo *info = calloc(1, sizeof(PpcDispatchRuntimeInfo));
-  info->role = role;
-  info->fn = fn;
-  info->next = family->runtime;
-  family->runtime = info;
+// Linker-built dispatch tables (linker-checks/FORMAT.md). Each unit emits the
+// records it knows about; lld merges them, numbers specializations by record
+// position, defines __pp_tagval_<X> and fills pp_table_<Fn>. No code runs at
+// startup.
+static Relocation *ppc_add_reloc(Relocation *cur, int offset, char *label, int size) {
+  Relocation *rel = calloc(1, sizeof(Relocation));
+  rel->offset = offset;
+  rel->label = calloc(1, sizeof(char *));
+  *rel->label = label;
+  rel->size = size;
+  cur->next = rel;
+  return rel;
 }
 
-static void finalize_ppc_runtime(void) {
-  for (PpcGen *gen = ppc_gens; gen; gen = gen->next) {
-    ppc_make_spec_ctors(gen->ty, gen->ty->ppc_specs);
-    ppc_make_spec_ptr_tags_ctor(gen);
-    ppc_make_spec_ptr_tags_dtor(gen);
-  }
+// Record order inside a section matters, so link data is collected in its own
+// list and placed before all other globals in emission order.
+static Obj *ppc_new_link_data(Obj ***tail, char *name, int size, int align,
+                              char *section, char *comdat) {
+  if (hashmap_get(&ppc_link_syms, name))
+    unreachable();
+  Obj *var = calloc(1, sizeof(Obj));
+  var->name = name;
+  var->ty = array_of(ty_char, size);
+  var->align = align;
+  var->is_definition = true;
+  var->is_used = true;
+  var->init_data = calloc(1, size);
+  var->section = section;
+  var->comdat = comdat;
+  **tail = var;
+  *tail = &var->next;
+  hashmap_put(&ppc_link_syms, name, var);
+  return var;
+}
 
+// pp_specs_<Gen> record { name, create_spec } (create_spec is not used by
+// ppchibicc and stays 0), labelled by its marker __pp_marker_<X>. Every record
+// has its own COMDAT group, so a header seen by many units yields one record.
+// The same group holds the parallel pp_spectags_<Gen> element used by
+// get_spec_ptr: the tag of the record, i.e. its own index.
+static void ppc_emit_spec_record(Obj ***tail, Type *base, char *marker, char *spec_name,
+                                 bool tag_zero) {
+  char *record = format("__pp_marker_%s", marker);
+  Obj *text = new_string_literal(spec_name, array_of(ty_char, strlen(spec_name) + 1));
+  Obj *rec = ppc_new_link_data(tail, record, 16, 8, ppc_specs_section(base), record);
+  rec->is_weak = true;
+  Relocation head = {};
+  ppc_add_reloc(&head, 0, text->name, 8);
+  rec->rel = head.next;
+
+  Obj *carrier = ppc_new_link_data(tail, format("__pp_spectag_%s", marker), 4, 4,
+                                   format("pp_spectags_%s", ppc_type_name(base)), record);
+  carrier->is_static = true;
+  if (!tag_zero) {
+    char *tagval = format("__pp_tagval_%s", marker);
+    ppc_link_sym(tagval, ty_char);
+    Relocation head2 = {};
+    ppc_add_reloc(&head2, 0, tagval, 4);
+    carrier->rel = head2.next;
+  }
+}
+
+// The tag-0 record goes first in every unit, so it is first in the linked
+// section and the constant tag 0 agrees with the linker's numbering. A closed
+// family is complete in every unit that sees it, so its records keep their
+// declaration-order constant tags as well. Units that see only a forward
+// declaration emit nothing.
+static void ppc_emit_gen_records(Obj ***tail, Type *base) {
+  if (!base->is_ppc_generalization || is_incomplete_struct(base))
+    return;
+  if (hashmap_get(&ppc_link_syms, format("__pp_marker_%s", ppc_zero_marker(base))))
+    return;
+  ppc_emit_spec_record(tail, base, ppc_zero_marker(base), ppc_zero_spec_name(base), true);
+  for (Member *spec = base->ppc_specs; spec; spec = spec->next)
+    if (spec->ppc_marker)
+      ppc_emit_spec_record(tail, base, spec->ppc_marker,
+                           format("%.*s", spec->name->len, spec->name->loc), false);
+}
+
+// Only a unit that sees a complete non-const family knows that an axis is
+// open. A unit that sees a family only through a forward declaration must not
+// decide: its stub would hide a hole in a closed table.
+static bool ppc_has_visible_open_axis(PpcFunc *fn) {
+  for (int i = 0; i < fn->ppc_param_count; i++) {
+    Type *base = fn->base_tys[i];
+    if (!is_incomplete_struct(base) && !base->is_ppc_const_generalization)
+      return true;
+  }
+  return false;
+}
+
+// pp_desc_<Fn> = { default, &__start_pp_specs_<Gen> per axis }, one COMDAT
+// copy per program. The unit that defines the all-general handler defines
+// __pp_default_<Fn>. Elsewhere it is weak:
+// - all axes closed: a weak reference. lld treats it, when unresolved, as
+//   "no default" and reports every empty cell (the completeness check);
+// - a visibly open axis: a weak alias of a diagnostic stub that a real
+//   default from any unit replaces;
+// - otherwise (closed or only forward-declared axes): a weak reference.
+static void ppc_emit_desc(Obj ***tail, PpcFunc *fn) {
+  ppc_closed_table_size(fn); // early diagnostic for oversized closed tables
+  char *name = format("__pp_desc_%s", fn->name);
+  int arity = fn->ppc_param_count;
+  Obj *desc = ppc_new_link_data(tail, name, 8 * (1 + arity), 8,
+                                format("pp_desc_%s", fn->name), name);
+  desc->is_weak = true;
+
+  char *dflt_name = format("__pp_default_%s", fn->name);
+  Relocation head = {};
+  Relocation *cur = ppc_add_reloc(&head, 0, dflt_name, 8);
+  for (int i = 0; i < arity; i++) {
+    Obj *start = ppc_link_sym(format("__start_%s", ppc_specs_section(fn->base_tys[i])),
+                              array_of(ty_char, 0));
+    cur = ppc_add_reloc(cur, 8 * (i + 1), start->name, 8);
+  }
+  desc->rel = head.next;
+
+  Obj *dflt = ppc_link_sym(dflt_name, ty_char);
+  Obj *handler = ppc_default_handler(fn);
+  dflt->is_weak = true;
+  if (handler && handler->is_definition) {
+    dflt->is_weak = false;
+    dflt->is_definition = true;
+    dflt->alias_of = handler->name;
+    handler->is_root = true;
+  } else if (ppc_has_visible_open_axis(fn)) {
+    dflt->is_definition = true;
+    dflt->alias_of = ppc_make_abort_stub(fn, fn->name_tok)->name;
+  }
+}
+
+static char *ppc_param_marker(Type *base, Type *param) {
+  if (ppc_param_index(param) == 0)
+    return ppc_zero_marker(base);
+  Member *tag = ppc_tag_member(param->base);
+  if (!tag || !tag->ppc_marker)
+    error_tok(param->name_pos, "PPC specialization has no pp_specs record");
+  return tag->ppc_marker;
+}
+
+// pp_impl_<Fn> = { handler, marker per axis }, emitted only where the handler
+// is defined: a declaration seen through a header must not add a second
+// record, which lld would report as a duplicate handler.
+static void ppc_emit_impl_records(Obj ***tail, PpcFunc *fn) {
+  int arity = fn->ppc_param_count;
+  for (PpcHandler *h = fn->handlers; h; h = h->next) {
+    if (h->is_default || h->is_abstract || !h->fn || !h->fn->is_definition)
+      continue;
+    Obj *rec = ppc_new_link_data(tail, new_unique_name(), 8 * (1 + arity), 8,
+                                 format("pp_impl_%s", fn->name), NULL);
+    rec->is_static = true;
+    Relocation head = {};
+    Relocation *cur = ppc_add_reloc(&head, 0, h->fn->name, 8);
+    int i = 0;
+    for (Type *param = h->param_tys; param; param = param->next, i++) {
+      char *marker = format("__pp_marker_%s", ppc_param_marker(fn->base_tys[i], param));
+      ppc_link_sym(marker, ty_char);
+      cur = ppc_add_reloc(cur, 8 * (i + 1), marker, 8);
+    }
+    rec->rel = head.next;
+    h->fn->is_root = true;
+  }
+}
+
+static void finalize_ppc_link_data(void) {
+  Obj *head = NULL;
+  Obj **tail = &head;
+  for (PpcGen *gen = ppc_gens; gen; gen = gen->next)
+    ppc_emit_gen_records(&tail, gen->ty);
   for (PpcFunc *fn = ppc_funcs; fn; fn = fn->next) {
+    ppc_emit_desc(&tail, fn);
+    ppc_emit_impl_records(&tail, fn);
     ppc_make_candidates(fn);
-    ppc_describe_runtime(fn, "allocate", ppc_make_table_ctor(fn));
-    ppc_describe_runtime(fn, "release", ppc_make_table_dtor(fn));
-    for (PpcHandler *handler = fn->handlers; handler; handler = handler->next)
-      ppc_describe_runtime(fn, "handler", ppc_make_handler_ctor(fn, handler));
-    if (ppc_has_concrete_default_handler(fn))
-      ppc_describe_runtime(fn, "default", ppc_make_fill_ctor(fn, ppc_default_handler(fn, fn->name_tok), 301));
-    ppc_describe_runtime(fn, "check", ppc_make_exhaustive_check_ctor(fn));
-    // Error stubs must not mask a closed-family completeness check or
-    // block a real default coming from another (possibly opaque) unit.
-    if (!ppc_needs_exhaustive_check(fn) && !ppc_has_concrete_default_handler(fn))
-      ppc_describe_runtime(fn, "stub", ppc_make_fill_ctor(fn, ppc_default_handler(fn, fn->name_tok), 361));
   }
   for (PpcCall *site = ppc_calls; site; site = site->next)
     ppc_optimize_call(site);
+  *tail = globals;
+  globals = head;
 }
 
 static bool is_ppc_function(Token *tok) {
@@ -6466,11 +6266,9 @@ static PpcFunc *get_or_create_ppc_func(Token *name, Type *return_ty, Type *ppc_p
   fn->base_tys = ppc_base_ty_array(ppc_params, fn->ppc_param_count);
   fn->regular_params = copy_param_list(regular_params);
   fn->is_variadic = is_variadic;
-  for (int i = 0; i < fn->ppc_param_count; i++)
-    ensure_ppc_count_var(fn->base_tys[i]);
-  fn->table_var =
-    new_ppc_common_var(format("__ppc_%s_table", fn->name),
-                       pointer_to(pointer_to(ppc_generic_func_type(fn))));
+  // pp_table_<Fn> is synthesized by lld, which defines its __start_ symbol.
+  fn->table_var = ppc_link_sym(format("__start_pp_table_%s", fn->name),
+                               array_of(pointer_to(ppc_generic_func_type(fn)), 0));
   fn->next = ppc_funcs;
   ppc_funcs = fn;
   return fn;
@@ -6915,7 +6713,7 @@ Obj *parse(Token *tok) {
     tok = global_variable(tok, basety, &attr);
   }
 
-  finalize_ppc_runtime();
+  finalize_ppc_link_data();
 
   for (Obj *var = globals; var; var = var->next)
     if (var->is_root)

@@ -54,9 +54,7 @@ static void usage(int status) {
   fprintf(stderr, "  --backend=llvm  compile C or .ll/.bc using external opt and llc\n");
   fprintf(stderr, "  --backend=x86-64  use the original backend (default)\n");
   fprintf(stderr, "  --ppc-dispatch=auto|runtime|table|switch  guarded closed-family dispatch\n");
-  fprintf(stderr, "  --closed-program  build a complete LLVM program; -c stores raw IR objects\n");
-  fprintf(stderr, "  --closed-family=NAME  require a resolved closed family (repeatable)\n");
-  fprintf(stderr, "  --closed-report=PATH  final closure manifest (default: OUTPUT.closed.json)\n");
+  fprintf(stderr, "  PPCHIBICC_LD  linker (default: ld.lld, required for PPC dispatch tables)\n");
   fprintf(stderr, "  -O0/-O1/-O2/-O3/-Os/-Oz  LLVM optimization level (default: -O0)\n");
   fprintf(stderr, "  PPCHIBICC_LLVM_OPT / PPCHIBICC_LLVM_LLC override tool paths\n");
   fprintf(stderr, "  .c/.ppc are source files; .h/.pph are headers (-E/-M, or explicit -x c)\n");
@@ -188,6 +186,11 @@ static void parse_args(int argc, char **argv) {
       continue;
     }
 
+    // The closed-program sealer froze tables built by startup constructors.
+    // lld now builds every PPC table at link time, so the mode is gone.
+    if (!strcmp(argv[i], "--closed-program") || !strncmp(argv[i], "--closed-family=", 16) ||
+        !strncmp(argv[i], "--closed-report=", 16))
+      error("%s is superseded by linker-built PPC tables (lld)", argv[i]);
     if (!strcmp(argv[i], "--closed-program")) {
       opt_closed_program = true;
       continue;
@@ -789,10 +792,17 @@ static char *find_gcc_libpath(void) {
   error("gcc library path is not found");
 }
 
+// PPC dispatch tables, tags and specialization counts are produced by the
+// PP extension of lld (linker-checks/FORMAT.md), so lld is the default linker.
+static char *linker_command(void) {
+  char *ld = getenv("PPCHIBICC_LD");
+  return ld && *ld ? ld : "ld.lld";
+}
+
 static void run_linker(StringArray *inputs, char *output) {
   StringArray arr = {};
 
-  strarray_push(&arr, "ld");
+  strarray_push(&arr, linker_command());
   strarray_push(&arr, "-o");
   strarray_push(&arr, output);
   strarray_push(&arr, "-m");
